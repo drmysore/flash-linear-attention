@@ -119,18 +119,19 @@ def naive_chunk_kda(
     k = k.repeat_interleave(G, dim=1)          # [B, HV, NT, BT, K]
     g = g.cumsum(-2)
 
-    # note that diagonal is masked.
-    mask = torch.triu(torch.ones(BT, BT, dtype=torch.bool, device=q.device), diagonal=0)
-
-    # Akk uses k (expanded to HV) and g (per value head)
+    # Akk uses k (expanded to HV) and g (per value head).
+    # Restrict to strictly lower-triangular rows (c > i) before exp() so positive
+    # upper-triangular decay differences cannot overflow and produce NaN gradients.
     A = torch.zeros(*g.shape[:-1], BT, dtype=torch.float, device=q.device)
-    for i in range(BT):
+    for i in range(BT - 1):
         k_i = k[..., i, :]
         g_i = g[..., i:i+1, :]
-        A[..., i] = torch.einsum('... c d, ... d -> ... c', k * (g - g_i).exp(), k_i)
-    A = A * beta[..., None]
-
-    A = -A.masked_fill(mask, 0)
+        A[..., i + 1:, i] = torch.einsum(
+            '... c d, ... d -> ... c',
+            k[..., i + 1:, :] * (g[..., i + 1:, :] - g_i).exp(),
+            k_i,
+        )
+    A = -(A * beta[..., None])
     for i in range(1, BT):
         A[..., i, :i] = A[..., i, :i].clone() + (A[..., i, :, None].clone() * A[..., :, :i].clone()).sum(-2)
     A = (A + torch.eye(BT, dtype=torch.float, device=q.device)) * beta[..., None, :]
@@ -142,7 +143,6 @@ def naive_chunk_kda(
     if initial_state is not None:
         S += initial_state
     o = torch.zeros_like(v)
-    mask = torch.triu(torch.ones(BT, BT, dtype=torch.bool, device=q.device), diagonal=1)
     for i in range(0, NT):
         # [B, HV, BT, ...]
         q_i = q[:, :, i]      # [B, HV, BT, K]
@@ -150,13 +150,17 @@ def naive_chunk_kda(
         u_i = u[:, :, i]        # [B, HV, BT, V]
         g_i = g[:, :, i]        # [B, HV, BT, K]
         w_i = w[:, :, i]        # [B, HV, BT, K]
-        # Aqk: per value head (q from qk head, g from value head, k from qk head)
+        # Aqk: per value head (q from qk head, g from value head, k from qk head).
+        # Restrict to causal rows (c >= j) before exp() to avoid upper-triangular overflow.
         Aqk = torch.zeros(B, HV, BT, BT, dtype=torch.float, device=q.device)
         for j in range(BT):
             k_j = k[:, :, i, j]
             g_j = g[:, :, i, j:j+1, :]
-            Aqk[..., j] = torch.einsum('... c d, ... d -> ... c', q_i * (g_i - g_j).exp(), k_j)
-        Aqk = Aqk.masked_fill(mask, 0)
+            Aqk[..., j:, j] = torch.einsum(
+                '... c d, ... d -> ... c',
+                q_i[..., j:, :] * (g_i[..., j:, :] - g_j).exp(),
+                k_j,
+            )
         v_i = u_i - w_i @ S
         o[:, :, i] = (q_i * g_i.exp()) @ S + Aqk @ v_i
         S = S * rearrange(g_i[:, :, -1].exp(), 'b h k -> b h k 1')
